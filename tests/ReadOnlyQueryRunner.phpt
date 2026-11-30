@@ -53,15 +53,16 @@ $assertRejects('select 1 --x ; drop table t');
 $mask = static fn (string $sql, bool $isMysql = true): string => ReadOnlyQueryRunner::maskLiteralsAndComments($sql, $isMysql);
 
 // Literals and quoted identifiers are masked, so their content neither fails nor fakes the check.
-Assert::same("select  q  from t where status =  q ", $mask("select `delete` from t where status = 'update;'"));
-Assert::same('select  q ,  q ', $mask("select 'it''s', 'a\\'b'"));
+Assert::same("select  qi  from t where status =  q ", $mask("select `delete` from t where status = 'update;'"));
+Assert::same('select  q ,  q ', $mask("select 'it''s', 'a\\\\b'"));
 Assert::same('select 1  ', $mask('select 1 # trailing'));
 Assert::same("select 1  \n", $mask("select 1 -- trailing\n"));
 Assert::same('select 1  , 2', $mask('select 1 /* c */, 2'));
-// PostgreSQL: `#` is an operator, backslash escapes only in E'…' strings.
+// PostgreSQL: `#` is an operator; a backslash before a quote is refused (it escapes only in E'…' and with
+// standard_conforming_strings off, which the check cannot see).
 Assert::same('select 1 # 2', $mask('select 1 # 2', false));
-Assert::same('select  q   q ', $mask("select 'a\\' 'b'", false));
-Assert::same("select E q ", $mask("select E'a\\'b'", false));
+Assert::exception(static fn () => $mask("select 'a\\' 'b'", false), InvalidArgumentException::class);
+Assert::exception(static fn () => $mask("select E'a\\'b'", false), InvalidArgumentException::class);
 // PostgreSQL dollar quotes are literals: a quote inside one must not open a literal the server never sees
 // and hide the code after it from the check (before 4.2.2 they stayed unmasked).
 Assert::same('select  q ,  q ', $mask('select $$it\'s; delete$$, $tag$x$tag$', false));
@@ -73,6 +74,37 @@ $assertRejectsPgsql = static function (string $sql) use ($connection): void {
 };
 $assertRejectsPgsql('select $$"$$ x; delete from users; -- "');
 $assertRejectsPgsql("explain analyze with s as (select '--'), d as (delete from users returning 1) select * from d");
+
+// Bypasses found by LQDeck's weekly security review 2026-W49 (DK-2220), each run against a real MySQL 8.4 /
+// MariaDB 11.4 / PostgreSQL 17: the server executed what the check had masked as a literal or comment, or
+// called a server-side function the check never looked for.
+$assertRejects("select load_file('/etc/hostname')");
+$assertRejects("select get_lock('cron', 0)");
+$assertRejects("select `load_file`('/etc/hostname')");
+$assertRejects("select `get_lock`/* x */('cron', 0)");
+$assertRejects("select 1.5e-- 1, load_file('/x')");
+$assertRejects('select 1.5e+-- 1, 2');
+$assertRejects("select '\\', load_file('/x') as f -- '");
+$assertRejects("select 1 as \"a\\\", load_file('/x') as f #\"");
+$assertRejects('select /*+ MAX_EXECUTION_TIME(0) */ 1');
+$assertRejectsPgsql("select pg_read_file('/etc/hostname')");
+$assertRejectsPgsql("select \"pg_read_file\"('/etc/hostname')");
+$assertRejectsPgsql("select pg_catalog.\"pg_read_file\" ('/etc/hostname')");
+$assertRejectsPgsql("select 1 --\r, pg_read_file('/etc/hostname')");
+$assertRejectsPgsql("select 1 /* /* */ ' */, pg_read_file('/etc/hostname') -- '");
+$assertRejectsPgsql("select name'\\', pg_read_file('/etc/hostname') -- '");
+$assertRejectsPgsql("select \$é\$ ' \$é\$ , pg_read_file('/etc/hostname') -- '");
+$assertRejectsPgsql("select 1 as é\$\$, pg_read_file('/etc/hostname') -- \$\$");
+$assertRejectsPgsql("select query_to_xml('select 1', true, false, '')");
+$assertRejectsPgsql("select * from ts_stat('select 1')");
+$assertRejectsPgsql("select 'a\\' , \$\$' , pg_read_file('/x') -- \$\$");
+$assertRejectsPgsql('select pg_try_advisory_lock(1)');
+
+// What the stricter lexer still lets through.
+Assert::same('select 1.5e-5, .5e2, 2e10', $mask('select 1.5e-5, .5e2, 2e10', false));
+Assert::same('select 1.5e+3', $mask('select 1.5e+3'));
+Assert::same('select  qi ,  qi . qi  from  qi ', $mask('select "order", "users"."id" from "users"', false));
+Assert::same('select 1 as  qi , délka', $mask('select 1 as "délka", délka', false));
 
 // Allowed starters.
 $wrapLimit = static function (string $sql, int $limit) use ($connection): string {
