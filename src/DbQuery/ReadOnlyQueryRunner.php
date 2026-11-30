@@ -52,6 +52,29 @@ final class ReadOnlyQueryRunner
 	];
 
 	/**
+	 * Functions that read server files, run OS commands, reach other servers, act on other sessions
+	 * or run a query given as a string — none of that is stopped by a read-only session. Kept in
+	 * sync with LQDeck's `ReadOnlySqlGuard`, which checks every query before it reaches here.
+	 */
+	private const FORBIDDEN_FUNCTIONS = [
+		'load_file', 'outfile', 'dumpfile', 'sys_exec', 'sys_eval', 'get_lock',
+		'pg_read_file', 'pg_read_binary_file', 'pg_ls_dir', 'pg_stat_file',
+		'pg_ls_logdir', 'pg_ls_waldir', 'pg_ls_tmpdir', 'pg_ls_archive_statusdir',
+		'lo_import', 'lo_export',
+		'dblink', 'dblink_exec', 'dblink_connect', 'dblink_connect_u', 'dblink_send_query', 'dblink_open',
+		'pg_terminate_backend', 'pg_cancel_backend', 'pg_advisory_lock', 'pg_advisory_lock_shared',
+		'pg_try_advisory_lock', 'pg_try_advisory_lock_shared', 'pg_advisory_xact_lock', 'pg_advisory_xact_lock_shared',
+		'pg_file_write', 'pg_file_rename', 'pg_file_unlink', 'pg_logdir_ls',
+		'query_to_xml', 'query_to_xmlschema', 'query_to_xml_and_xmlschema', 'cursor_to_xml', 'cursor_to_xmlschema', 'ts_stat',
+	];
+
+	/** What a masked string literal becomes. */
+	private const MASKED_LITERAL = ' q ';
+
+	/** What a masked quoted identifier becomes — followed by `(` it would be a function call the name check cannot see. */
+	private const MASKED_IDENTIFIER = ' qi ';
+
+	/**
 	 * @param array{driver: string, host: string, port?: int|null, database: string, username: string, password?: string|null} $connection
 	 */
 	public function __construct(
@@ -128,18 +151,28 @@ final class ReadOnlyQueryRunner
 	}
 
 	/**
-	 * Copy of $sql for the keyword check: every string literal and quoted identifier becomes `q`,
-	 * every comment a space — lexed the way the server lexes them, so a `#` or `;` inside a literal
-	 * neither hides nor fakes a statement. Where the lexers of the two servers differ, it masks less
-	 * than the server would (a stricter check), never more:
-	 *  - MySQL: `#` and `-- ` (dash dash + whitespace) are comments; `--x` is not; backslash escapes
-	 *    a quote (default sql_mode);
-	 *  - PostgreSQL: `--` is always a comment, `#` is an operator, backslash escapes only in `E'…'`;
-	 *    dollar-quoted strings (`$$…$$`, `$tag$…$tag$`) are literals too — left unmasked, a quote
-	 *    inside one would open a literal the server never sees and hide the code after it.
+	 * Copy of $sql for the keyword check: every string literal becomes `q`, every quoted identifier
+	 * `qi`, every comment a space — lexed the way the server lexes them, so a `#` or `;` inside a
+	 * literal neither hides nor fakes a statement. Where the lexers of the two servers (or two
+	 * settings of one server) differ, it refuses the query or masks less than the server would
+	 * (a stricter check), never more:
+	 *  - MySQL: `#` and `-- ` (dash dash + whitespace) are comments; `--x` is not;
+	 *  - PostgreSQL: `--` is always a comment, `#` is an operator; dollar-quoted strings (`$$…$$`,
+	 *    `$tag$…$tag$`) are literals too — left unmasked, a quote inside one would open a literal
+	 *    the server never sees and hide the code after it;
+	 *  - a line comment ends at `\r` or `\n` (PostgreSQL stops at both);
+	 *  - a backslash before a quote is refused: whether it escapes the quote depends on `sql_mode`
+	 *    (NO_BACKSLASH_ESCAPES), `standard_conforming_strings` and the `E'…'` prefix, none of which
+	 *    the check can see — double the quote instead;
+	 *  - `"…"` is a string in MySQL and an identifier under ANSI_QUOTES or in PostgreSQL, so it is
+	 *    masked as an identifier;
+	 *  - a comment inside a comment is refused (PostgreSQL nests them, MySQL does not);
+	 *  - a number with an exponent and no digits after it (`1.5e-- 1`) is refused: MySQL then reads
+	 *    `--` as a minus and runs what the check takes for a comment.
 	 *
 	 * Refuses MySQL / MariaDB executable comments (`/*! … *\/`, `/*M! … *\/`) — the server runs
-	 * their content — and unterminated literals or comments.
+	 * their content —, optimizer hints (`/*+ … *\/`, they could lift the statement timeout) and
+	 * unterminated literals or comments.
 	 */
 	public static function maskLiteralsAndComments(string $sql, bool $isMysql): string
 	{
@@ -152,10 +185,15 @@ final class ReadOnlyQueryRunner
 			$next = $position + 1 < $length ? $sql[$position + 1] : '';
 
 			if ($char === '\'' || $char === '"' || $char === '`') {
-				$prefix = $position > 0 ? $sql[$position - 1] : '';
-				$backslashEscapes = $char !== '`' && ($isMysql || ($char === '\'' && ($prefix === 'E' || $prefix === 'e')));
-				$position = self::findClosingQuote($sql, $position, $char, $backslashEscapes);
-				$masked .= ' q ';
+				$end = self::findClosingQuote($sql, $position, $char, false);
+
+				// A backtick never escapes; a PostgreSQL "identifier" neither.
+				if (($char === '\'' || ($char === '"' && $isMysql)) && self::findClosingQuote($sql, $position, $char, true) !== $end) {
+					throw new InvalidArgumentException('A backslash before a quote is not allowed inside a quoted string; double the quote instead.');
+				}
+
+				$position = $end;
+				$masked .= $char === '\'' ? self::MASKED_LITERAL : self::MASKED_IDENTIFIER;
 
 				continue;
 			}
@@ -165,7 +203,7 @@ final class ReadOnlyQueryRunner
 
 				if ($end !== null) {
 					$position = $end;
-					$masked .= ' q ';
+					$masked .= self::MASKED_LITERAL;
 
 					continue;
 				}
@@ -175,7 +213,7 @@ final class ReadOnlyQueryRunner
 				$third = $position + 2 < $length ? $sql[$position + 2] : '';
 				$fourth = $position + 3 < $length ? $sql[$position + 3] : '';
 
-				if ($third === '!' || ($third === 'M' && $fourth === '!')) {
+				if ($third === '!' || ($third === 'M' && $fourth === '!') || $third === '+') {
 					throw new InvalidArgumentException('Executable comments are not allowed.');
 				}
 
@@ -183,6 +221,10 @@ final class ReadOnlyQueryRunner
 
 				if ($end === false) {
 					throw new InvalidArgumentException('Unterminated comment.');
+				}
+
+				if (\str_contains(\substr($sql, $position + 2, $end - $position - 2), '/*')) {
+					throw new InvalidArgumentException('Nested comments are not allowed.');
 				}
 
 				$position = $end + 2;
@@ -195,8 +237,7 @@ final class ReadOnlyQueryRunner
 				|| ($char === '-' && $next === '-' && (!$isMysql || $position + 2 >= $length || \ctype_space($sql[$position + 2]) || \ctype_cntrl($sql[$position + 2])));
 
 			if ($isLineComment) {
-				$end = \strpos($sql, "\n", $position);
-				$position = $end === false ? $length : $end;
+				$position += \strcspn($sql, "\r\n", $position);
 				$masked .= ' ';
 
 				continue;
@@ -204,6 +245,10 @@ final class ReadOnlyQueryRunner
 
 			$masked .= $char;
 			$position++;
+		}
+
+		if (\preg_match('/(?<![A-Za-z0-9_$\x80-\xff.])(?:\d+\.\d*|\.\d+)[eE][+-]?+(?![0-9])/', $masked) === 1) {
+			throw new InvalidArgumentException('A number with an incomplete exponent is not allowed.');
 		}
 
 		return $masked;
@@ -293,6 +338,17 @@ final class ReadOnlyQueryRunner
 		foreach (self::FORBIDDEN_KEYWORDS as $keyword) {
 			if (\preg_match('/\b' . $keyword . '\b/i', $body) === 1) {
 				throw new InvalidArgumentException("Disallowed keyword in query: {$keyword}.");
+			}
+		}
+
+		// `"pg_read_file"(…)` / `` `load_file`(…) ``: a quoted name calls the same function.
+		if (\preg_match('/\b' . \trim(self::MASKED_IDENTIFIER, self::TRIM_CHARACTERS) . '\s*\(/', $body) === 1) {
+			throw new InvalidArgumentException('Quoted function names are not allowed.');
+		}
+
+		foreach (self::FORBIDDEN_FUNCTIONS as $function) {
+			if (\preg_match('/\b' . $function . '\b/i', $body) === 1) {
+				throw new InvalidArgumentException("Disallowed function in query: {$function}.");
 			}
 		}
 	}
@@ -420,11 +476,12 @@ final class ReadOnlyQueryRunner
 	{
 		$previous = $open > 0 ? $sql[$open - 1] : '';
 
-		if ($previous !== '' && (\ctype_alnum($previous) || $previous === '_' || $previous === '$')) {
+		// PostgreSQL identifiers take any non-ASCII byte too (`é$$` is an identifier, not a quote).
+		if ($previous !== '' && (\ctype_alnum($previous) || $previous === '_' || $previous === '$' || \ord($previous) >= 0x80)) {
 			return null;
 		}
 
-		if (\preg_match('/\G\$([A-Za-z_][A-Za-z0-9_]*)?\$/', $sql, $match, 0, $open) !== 1) {
+		if (\preg_match('/\G\$([A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*)?\$/', $sql, $match, 0, $open) !== 1) {
 			return null;
 		}
 

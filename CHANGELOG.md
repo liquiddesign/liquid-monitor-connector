@@ -3,6 +3,24 @@
 All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.2.3] — 2026-11-30
+
+### Security
+- DB query API: the read-only check could still be bypassed (LQDeck security review 2026-W49, DK-2220). Each of these
+  passed the check and ran on a real MySQL 8.4 / MariaDB 11.4 / PostgreSQL 17:
+  - server-side functions were not checked at all — `select load_file(…)`, `pg_read_file(…)`, `dblink_exec(…)`, and the
+    same under a quoted name (`` `load_file`(…) ``, `"pg_read_file"(…)`);
+  - MySQL `1.5e-- 1` — MySQL reads `--` as a minus, so what the check took for a comment ran;
+  - a `--` comment ended by `\r`, nested `/* */` comments, `name'\'` taken for an `E'…'` string and non-ASCII
+    dollar-quote tags (PostgreSQL);
+  - a literal whose end depends on `NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES` or `standard_conforming_strings`;
+  - a query passed as a string to `query_to_xml` / `ts_stat`.
+
+  The check now denies file, OS, remote-server, session and lock functions and a quoted name called as a function, and
+  refuses optimizer hints (`/*+ … */`), nested comments, a number with an incomplete exponent and a backslash before a
+  quote inside a string (double the quote instead: `'it''s'`). A line comment ends at `\r` or `\n`. Same rules as
+  LQDeck's guard, which checks every query before it reaches the connector.
+
 ## [4.2.2] — 2026-11-24
 
 ### Security
